@@ -1,0 +1,112 @@
+name: Update USD rate from NBRK
+
+# Курс USD для калькуляторов, которые читают <папка>/usd-rate.json.
+# Сайты лежат в этом репозитории, поэтому курс обновляется здесь —
+# во всех папках из SITES одним коммитом.
+
+on:
+  schedule:
+    # НБРК публикует курс 2 раза в день: в 11:02 и 15:32 по Алматы (UTC+5).
+    # Забираем сразу после публикации + дубль-прогон на случай задержек
+    # планировщика GitHub (коммит происходит только если курс изменился).
+    - cron: '10 6 * * *'   # 11:10 Алматы — после публикации 11:02
+    - cron: '40 6 * * *'   # 11:40 Алматы — страховка
+    - cron: '40 10 * * *'  # 15:40 Алматы — после публикации 15:32
+    - cron: '10 11 * * *'  # 16:10 Алматы — страховка
+    - cron: '0 1 * * *'    # 06:00 Алматы — ночная сверка на случай пропуска
+  workflow_dispatch: # ручной запуск
+
+concurrency:
+  group: usd-rate
+  cancel-in-progress: false
+
+env:
+  # Папки сайтов, которым нужен курс
+  SITES: calc-gold-vue calc-platinum-vue calc-saqtau-invest-vue calc-aqyl-keleshek-usd-vue
+
+jobs:
+  update-rate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Fetch USD rate from NBRK (rss/rates_all.xml)
+        run: |
+          URL="https://nationalbank.kz/rss/rates_all.xml"
+          XML=$(curl -sf --max-time 20 "$URL" || true)
+
+          if [ -z "$XML" ]; then
+            echo "::warning::NBRK request failed, keeping existing files"
+            exit 0
+          fi
+
+          # Нормализуем XML (тег на строку) и берём блок item для USD:
+          #   <title>USD</title><pubDate>07.07.2026</pubDate>
+          #   <description>472.03</description><quant>1</quant>
+          BLOCK=$(echo "$XML" | sed 's/></>\n</g' | grep -A6 '<title>USD</title>' || true)
+
+          RATE=$(echo "$BLOCK"  | sed -n 's/.*<description>\([0-9.,][0-9.,]*\)<\/description>.*/\1/p' | head -1 | tr ',' '.')
+          FDATE=$(echo "$BLOCK" | sed -n 's/.*<pubDate>\([0-9.][0-9.]*\)<\/pubDate>.*/\1/p' | head -1)
+          QUANT=$(echo "$BLOCK" | sed -n 's/.*<quant>\([0-9][0-9]*\)<\/quant>.*/\1/p' | head -1)
+
+          if [ -z "$RATE" ] || [ -z "$FDATE" ]; then
+            echo "::warning::Could not parse USD from rates_all.xml, keeping existing files"
+            exit 0
+          fi
+
+          # Курс за 1 единицу валюты (у USD quant всегда 1 — на всякий случай)
+          if [ -n "$QUANT" ] && [ "$QUANT" -gt 1 ] 2>/dev/null; then
+            RATE=$(awk -v r="$RATE" -v q="$QUANT" 'BEGIN{printf "%g", r/q}')
+          fi
+
+          # Санити-проверка: курс — положительное число в разумных пределах
+          if ! awk -v r="$RATE" 'BEGIN{exit !(r+0 > 50 && r+0 < 100000)}'; then
+            echo "::warning::Parsed rate '$RATE' looks invalid, keeping existing files"
+            exit 0
+          fi
+
+          echo "Parsed rate: $RATE, date: $FDATE (NBRK rss/rates_all.xml)"
+
+          # Перезаписываем, только если хотя бы в одной папке курс или дата другие, —
+          # иначе каждый прогон плодил бы пустые коммиты из-за поля updated.
+          CHANGED=0
+          for S in $SITES; do
+            if [ ! -d "$S" ]; then continue; fi
+            CUR_RATE=$(sed -n 's/.*"rate": *\([0-9.]*\).*/\1/p'  "$S/usd-rate.json" 2>/dev/null | head -1)
+            CUR_DATE=$(sed -n 's/.*"date": *"\([^"]*\)".*/\1/p' "$S/usd-rate.json" 2>/dev/null | head -1)
+            if [ "$RATE" != "$CUR_RATE" ] || [ "$FDATE" != "$CUR_DATE" ]; then CHANGED=1; fi
+          done
+          if [ "$CHANGED" = 0 ]; then
+            echo "Rate unchanged ($RATE @ $FDATE) — nothing to update"
+            exit 0
+          fi
+
+          STAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for S in $SITES; do
+            if [ ! -d "$S" ]; then continue; fi
+            printf '{\n  "rate": %s,\n  "date": "%s",\n  "updated": "%s"\n}\n' \
+              "$RATE" "$FDATE" "$STAMP" > "$S/usd-rate.json"
+          done
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for S in $SITES; do
+            if [ -f "$S/usd-rate.json" ]; then git add "$S/usd-rate.json"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "chore: update USD rate from NBRK"
+            # Если в эту минуту кто-то опубликовал калькулятор — догоняем и пушим ещё раз
+            git push origin HEAD:main || {
+              git fetch --depth=50 origin main && git rebase origin/main && git push origin HEAD:main
+            }
+          fi
